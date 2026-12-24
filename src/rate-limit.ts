@@ -1,66 +1,124 @@
-export interface RateLimitDecision {
-  allowed: boolean;
-  retryAfterSeconds: number;
-  remaining: number;
-}
+import { createHmac } from "node:crypto";
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
+import type { CreateLimiter, LimitDecision } from "./contracts.ts";
 
-interface Bucket {
-  tokens: number;
-  updatedAt: number;
+/** Per check. A cold process needs most of a second for its first connection. */
+const TIMEOUT_MS = 1500;
+const BURST_LIMIT = 5;
+const SUSTAINED_LIMIT = 40;
+
+export interface UpstashLimiterOptions {
+  url: string | undefined;
+  token: string | undefined;
+  /** Secret for hashing client addresses, so Redis never stores a raw IP. */
+  ipKey: string | undefined;
+  namespace: string;
 }
 
 /**
- * In-memory token bucket. Capacity refills over the window, so a caller can
- * burst up to `capacity` requests and then sustains `capacity / window`.
+ * Setup happens on the first check so that a missing or broken configuration
+ * only disables link creation, never redirects.
  */
-export class TokenBucketRateLimiter {
-  private readonly capacity: number;
-  private readonly refillPerMs: number;
-  private readonly buckets = new Map<string, Bucket>();
-  private lastSweep = 0;
+export function createUpstashLimiter(options: UpstashLimiterOptions): CreateLimiter {
+  let check: CreateLimiter["check"] | undefined;
 
-  constructor(capacity = 10, windowMs = 60_000) {
-    this.capacity = capacity;
-    this.refillPerMs = capacity / windowMs;
-  }
+  return {
+    async check(clientIp) {
+      check ??= connect(options);
+      return check(clientIp);
+    },
+  };
+}
 
-  take(key: string, now: number = Date.now()): RateLimitDecision {
-    const bucket = this.buckets.get(key) ?? { tokens: this.capacity, updatedAt: now };
-    const elapsed = Math.max(0, now - bucket.updatedAt);
+function connect({ url, token, ipKey, namespace }: UpstashLimiterOptions): CreateLimiter["check"] {
+  if (!url || !token || !ipKey) throw new Error("Rate limiter is not configured");
 
-    bucket.tokens = Math.min(this.capacity, bucket.tokens + elapsed * this.refillPerMs);
-    bucket.updatedAt = now;
-    this.buckets.set(key, bucket);
+  const shared = {
+    timeout: TIMEOUT_MS,
+    analytics: false,
+    ephemeralCache: false,
+    enableTelemetry: false,
+  } as const;
+  const prefix = `kisa:${namespace}:create:ip`;
 
-    let decision: RateLimitDecision;
-    if (bucket.tokens >= 1) {
-      bucket.tokens -= 1;
-      decision = {
-        allowed: true,
-        retryAfterSeconds: 0,
-        remaining: Math.floor(bucket.tokens),
-      };
-    } else {
-      const waitMs = (1 - bucket.tokens) / this.refillPerMs;
-      decision = {
-        allowed: false,
-        retryAfterSeconds: Math.max(1, Math.ceil(waitMs / 1000)),
-        remaining: 0,
-      };
+  const burst = new Ratelimit({
+    ...shared,
+    // Replies with [remaining, reset, limit]; remaining is -1 when denied.
+    redis: createCheckedRedis(
+      url,
+      token,
+      ([remaining, reset, limit]) =>
+        remaining >= -1 && remaining < BURST_LIMIT && reset > 0 && limit === BURST_LIMIT,
+      3,
+    ),
+    prefix: `${prefix}:burst`,
+    limiter: Ratelimit.tokenBucket(1, "2 s", BURST_LIMIT),
+  });
+  const sustained = new Ratelimit({
+    ...shared,
+    // Replies with [used, limit]; used includes this request.
+    redis: createCheckedRedis(
+      url,
+      token,
+      ([used, limit]) => used >= 1 && limit === SUSTAINED_LIMIT,
+      2,
+    ),
+    prefix: `${prefix}:sustained`,
+    limiter: Ratelimit.fixedWindow(SUSTAINED_LIMIT, "10 m"),
+  });
+
+  return async (clientIp) => {
+    const identifier = createHmac("sha256", ipKey).update(clientIp).digest("hex");
+
+    // Sequential so that a denied burst does not use up the sustained budget.
+    const burstDecision = await consume(burst, identifier);
+    return burstDecision.allowed ? consume(sustained, identifier) : burstDecision;
+  };
+}
+
+/**
+ * Checks script replies before the SDK does arithmetic on them: it would treat
+ * a null counter as 0 and allow the request.
+ */
+function createCheckedRedis(
+  url: string,
+  token: string,
+  isPlausible: (reply: number[]) => boolean,
+  replyLength: number,
+): Redis {
+  const redis = new Redis({
+    url,
+    token,
+    retry: false,
+    enableTelemetry: false,
+    enableAutoPipelining: false,
+  });
+  const { eval: runScript, evalsha: runCachedScript } = redis;
+
+  const checked = <T>(reply: T): T => {
+    if (
+      !Array.isArray(reply) ||
+      reply.length !== replyLength ||
+      !reply.every((value) => Number.isSafeInteger(value)) ||
+      !isPlausible(reply)
+    ) {
+      throw new Error("Rate limiter returned a malformed response");
     }
+    return reply;
+  };
+  redis.eval = async (...args) => checked(await runScript(...args));
+  redis.evalsha = async (...args) => checked(await runCachedScript(...args));
+  return redis;
+}
 
-    this.sweep(now);
-    return decision;
-  }
+async function consume(limiter: Ratelimit, identifier: string): Promise<LimitDecision> {
+  const { success, reason, reset } = await limiter.limit(identifier);
 
-  private sweep(now: number): void {
-    if (now - this.lastSweep < 60_000) return;
-    this.lastSweep = now;
+  // The SDK reports a timeout as success, which would fail open.
+  if (reason === "timeout") throw new Error("Rate limiter timed out");
+  if (success) return { allowed: true };
 
-    for (const [key, bucket] of this.buckets) {
-      if (now - bucket.updatedAt > 10 * 60_000) {
-        this.buckets.delete(key);
-      }
-    }
-  }
+  const retryAfterSeconds = Math.max(1, Math.ceil((reset - Date.now()) / 1000));
+  return { allowed: false, retryAfterSeconds };
 }

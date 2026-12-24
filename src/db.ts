@@ -1,129 +1,200 @@
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import Database from "better-sqlite3";
-import { utcDayKey } from "./time.ts";
+import { rootCertificates } from "node:tls";
+import { PrismaPg } from "@prisma/adapter-pg";
+import pg from "pg";
+import type { LinkRecord, LinkRepository } from "./contracts.ts";
+import { Prisma, PrismaClient } from "./generated/prisma/client.ts";
+import type { Link } from "./generated/prisma/client.ts";
 
-export type AppDatabase = Database.Database;
+/**
+ * Public root certificate that signs Supabase's database and pooler
+ * certificates. It is not in Node's trust store, so verification fails without
+ * it. Source: https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt
+ * (also under Database Settings > SSL Configuration). Expires 2031-04-26.
+ */
+const SUPABASE_ROOT_CA = `-----BEGIN CERTIFICATE-----
+MIIDxDCCAqygAwIBAgIUbLxMod62P2ktCiAkxnKJwtE9VPYwDQYJKoZIhvcNAQEL
+BQAwazELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5l
+dyBDYXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJh
+c2UgUm9vdCAyMDIxIENBMB4XDTIxMDQyODEwNTY1M1oXDTMxMDQyNjEwNTY1M1ow
+azELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5ldyBD
+YXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJhc2Ug
+Um9vdCAyMDIxIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqQXW
+QyHOB+qR2GJobCq/CBmQ40G0oDmCC3mzVnn8sv4XNeWtE5XcEL0uVih7Jo4Dkx1Q
+DmGHBH1zDfgs2qXiLb6xpw/CKQPypZW1JssOTMIfQppNQ87K75Ya0p25Y3ePS2t2
+GtvHxNjUV6kjOZjEn2yWEcBdpOVCUYBVFBNMB4YBHkNRDa/+S4uywAoaTWnCJLUi
+cvTlHmMw6xSQQn1UfRQHk50DMCEJ7Cy1RxrZJrkXXRP3LqQL2ijJ6F4yMfh+Gyb4
+O4XajoVj/+R4GwywKYrrS8PrSNtwxr5StlQO8zIQUSMiq26wM8mgELFlS/32Uclt
+NaQ1xBRizkzpZct9DwIDAQABo2AwXjALBgNVHQ8EBAMCAQYwHQYDVR0OBBYEFKjX
+uXY32CztkhImng4yJNUtaUYsMB8GA1UdIwQYMBaAFKjXuXY32CztkhImng4yJNUt
+aUYsMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAB8spzNn+4VU
+tVxbdMaX+39Z50sc7uATmus16jmmHjhIHz+l/9GlJ5KqAMOx26mPZgfzG7oneL2b
+VW+WgYUkTT3XEPFWnTp2RJwQao8/tYPXWEJDc0WVQHrpmnWOFKU/d3MqBgBm5y+6
+jB81TU/RG2rVerPDWP+1MMcNNy0491CTL5XQZ7JfDJJ9CCmXSdtTl4uUQnSuv/Qx
+Cea13BX2ZgJc7Au30vihLhub52De4P/4gonKsNHYdbWjg7OWKwNv/zitGDVDB9Y2
+CMTyZKG3XEu5Ghl1LEnI3QmEKsqaCLv12BnVjbkSeZsMnevJPs1Ye6TjjJwdik5P
+o/bKiIz+Fq8=
+-----END CERTIFICATE-----`;
 
-export interface LinkRow {
-  slug: string;
-  url: string;
-  created_at: number;
-  clicks: number;
-  last_clicked_at: number | null;
-}
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-export interface LinkDto {
-  slug: string;
-  url: string;
-  clicks: number;
-  createdAt: string;
-  lastClickedAt: string | null;
-}
+/**
+ * TLS is always verified for remote hosts. pg lets TLS parameters in the URL
+ * override the `ssl` option, so they are removed: a pasted `sslmode=no-verify`
+ * or `sslmode=disable` cannot weaken the connection.
+ */
+export function createPool(connectionString: string): pg.Pool {
+  let url: URL;
+  try {
+    url = new URL(connectionString);
+  } catch {
+    // The original error carries the input, which contains the password.
+    throw new Error("The database connection string is not a valid URL.");
+  }
+  // "host" would redirect the connection after the loopback check below.
+  for (const key of [...url.searchParams.keys()]) {
+    if (/^(ssl|uselibpqcompat$|host$)/i.test(key)) url.searchParams.delete(key);
+  }
 
-export interface NewLink {
-  slug: string;
-  url: string;
-  createdAt: number;
-}
-
-export function openDatabase(file: string): AppDatabase {
-  mkdirSync(dirname(file), { recursive: true });
-
-  const db = new Database(file);
-  db.pragma("journal_mode = WAL");
-  db.pragma("synchronous = NORMAL");
-  db.pragma("busy_timeout = 5000");
-  db.pragma("foreign_keys = ON");
-
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS links (
-      slug TEXT PRIMARY KEY,
-      url TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      clicks INTEGER NOT NULL DEFAULT 0,
-      last_clicked_at INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS clicks_by_day (
-      slug TEXT NOT NULL,
-      day TEXT NOT NULL,
-      count INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (slug, day)
-    );
-  `);
-
-  return db;
-}
-
-/** Returns false when the slug already exists. */
-export function insertLink(db: AppDatabase, link: NewLink): boolean {
-  const result = db
-    .prepare(
-      `INSERT INTO links (slug, url, created_at, clicks, last_clicked_at)
-       VALUES (?, ?, ?, 0, NULL)
-       ON CONFLICT(slug) DO NOTHING`,
-    )
-    .run(link.slug, link.url, link.createdAt);
-
-  return result.changes > 0;
-}
-
-export function getLink(db: AppDatabase, slug: string): LinkRow | undefined {
-  return db
-    .prepare(
-      "SELECT slug, url, created_at, clicks, last_clicked_at FROM links WHERE slug = ?",
-    )
-    .get(slug) as LinkRow | undefined;
-}
-
-export function listLinks(db: AppDatabase): LinkDto[] {
-  const rows = db
-    .prepare(
-      `SELECT slug, url, created_at, clicks, last_clicked_at
-       FROM links
-       ORDER BY created_at DESC, slug ASC`,
-    )
-    .all() as LinkRow[];
-
-  return rows.map((row) => ({
-    slug: row.slug,
-    url: row.url,
-    clicks: row.clicks,
-    createdAt: new Date(row.created_at).toISOString(),
-    lastClickedAt:
-      row.last_clicked_at === null ? null : new Date(row.last_clicked_at).toISOString(),
-  }));
-}
-
-export function incrementClicks(db: AppDatabase, slug: string, now: number = Date.now()): void {
-  const day = utcDayKey(now);
-
-  const apply = db.transaction(() => {
-    const updated = db
-      .prepare("UPDATE links SET clicks = clicks + 1, last_clicked_at = ? WHERE slug = ?")
-      .run(now, slug);
-
-    if (updated.changes === 0) return;
-
-    db.prepare(
-      `INSERT INTO clicks_by_day (slug, day, count)
-       VALUES (?, ?, 1)
-       ON CONFLICT(slug, day) DO UPDATE SET count = count + 1`,
-    ).run(slug, day);
+  const pool = new pg.Pool({
+    connectionString: url.href,
+    ssl: LOOPBACK_HOSTS.has(url.hostname)
+      ? false
+      : { ca: [...rootCertificates, SUPABASE_ROOT_CA], rejectUnauthorized: true },
+    max: 3,
+    connectionTimeoutMillis: 3_000,
+    idleTimeoutMillis: 5_000,
+    query_timeout: 5_000,
   });
-
-  apply();
+  // An idle connection dropped by the server must not crash the process.
+  // Only the code is logged, because messages can name the host or user.
+  pool.on("error", (error) => {
+    const { code } = error as NodeJS.ErrnoException;
+    const safeCode = typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : "unknown";
+    console.error("[db] idle connection error:", safeCode);
+  });
+  return pool;
 }
 
-export function getDailyClicks(
-  db: AppDatabase,
-  slug: string,
-  sinceDay: string,
-): Map<string, number> {
-  const rows = db
-    .prepare("SELECT day, count FROM clicks_by_day WHERE slug = ? AND day >= ? ORDER BY day")
-    .all(slug, sinceDay) as Array<{ day: string; count: number }>;
+/** Connects lazily: nothing touches the network until the first query. */
+export function createRepository(connectionString: string): {
+  repository: LinkRepository;
+  close(): Promise<void>;
+} {
+  const pool = createPool(connectionString);
+  const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
 
-  return new Map(rows.map((row) => [row.day, row.count]));
+  const repository: LinkRepository = {
+    async insertLink({ slug, url }) {
+      try {
+        await prisma.link.create({ data: { slug, url }, select: { slug: true } });
+        return true;
+      } catch (error) {
+        // The primary key is the only unique constraint on links.
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+          return false;
+        }
+        throw error;
+      }
+    },
+
+    async getLink(slug) {
+      const link = await prisma.link.findUnique({ where: { slug } });
+      return link ? toRecord(link) : null;
+    },
+
+    async recordClick(slug, at) {
+      const timestamp = at.toISOString();
+      const day = timestamp.slice(0, 10);
+      // One statement, so the total and the day bucket commit together without
+      // an interactive transaction. GREATEST ignores NULL.
+      const rows = await prisma.$queryRaw<Array<{ slug: string }>>`
+        WITH updated AS (
+          UPDATE links
+          SET clicks = clicks + 1,
+              last_clicked_at = GREATEST(last_clicked_at, ${timestamp}::text::timestamptz)
+          WHERE slug = ${slug}
+          RETURNING slug
+        )
+        INSERT INTO clicks_by_day (slug, day, count)
+        SELECT slug, ${day}::text::date, 1 FROM updated
+        ON CONFLICT (slug, day) DO UPDATE SET count = clicks_by_day.count + 1
+        RETURNING slug`;
+      return rows.length > 0;
+    },
+
+    async getStats(slug, firstDay, lastDay) {
+      const row = await prisma.link.findUnique({
+        where: { slug },
+        include: {
+          days: { where: { day: { gte: utcDay(firstDay), lte: utcDay(lastDay) } } },
+        },
+      });
+      if (!row) return null;
+
+      return {
+        link: toRecord(row),
+        daily: new Map(
+          row.days.map(({ day, count }) => [
+            day.toISOString().slice(0, 10),
+            toSafeNumber(count),
+          ]),
+        ),
+      };
+    },
+
+    async listLinks({ limit, after }) {
+      const rows = await prisma.link.findMany({
+        ...(after && {
+          where: {
+            OR: [
+              { createdAt: { lt: after.createdAt } },
+              { createdAt: after.createdAt, slug: { gt: after.slug } },
+            ],
+          },
+        }),
+        orderBy: [{ createdAt: "desc" }, { slug: "asc" }],
+        take: limit + 1,
+      });
+
+      const links = rows.slice(0, limit).map(toRecord);
+      const last = links.at(-1);
+      return {
+        links,
+        nextCursor:
+          rows.length > limit && last ? { createdAt: last.createdAt, slug: last.slug } : null,
+      };
+    },
+
+    async ping() {
+      await prisma.$queryRaw`SELECT 1`;
+    },
+  };
+
+  return {
+    repository,
+    async close() {
+      await prisma.$disconnect();
+      await pool.end();
+    },
+  };
+}
+
+function utcDay(day: string): Date {
+  return new Date(`${day}T00:00:00.000Z`);
+}
+
+function toRecord(link: Link): LinkRecord {
+  return {
+    slug: link.slug,
+    url: link.url,
+    createdAt: link.createdAt,
+    clicks: toSafeNumber(link.clicks),
+    lastClickedAt: link.lastClickedAt,
+  };
+}
+
+function toSafeNumber(value: bigint): number {
+  const result = Number(value);
+  if (!Number.isSafeInteger(result)) throw new RangeError("Counter exceeds the safe integer range.");
+  return result;
 }

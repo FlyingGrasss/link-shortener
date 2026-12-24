@@ -1,0 +1,36 @@
+generator client {
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  runtime                = "nodejs"
+  moduleFormat           = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension    = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Link {
+  slug          String    @id @db.VarChar(32)
+  url           String
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  clicks        BigInt    @default(0)
+  lastClickedAt DateTime? @map("last_clicked_at") @db.Timestamptz(3)
+
+  days ClickByDay[]
+
+  @@index([createdAt(sort: Desc), slug(sort: Asc)])
+  @@map("links")
+}
+
+model ClickByDay {
+  slug  String   @db.VarChar(32)
+  day   DateTime @db.Date
+  count BigInt   @default(0)
+
+  link Link @relation(fields: [slug], references: [slug], onDelete: Cascade)
+
+  @@id([slug, day])
+  @@map("clicks_by_day")
+}

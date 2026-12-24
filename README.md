@@ -1,211 +1,150 @@
-# kısa
+# kisa
 
-Small, self-contained URL shortener built with Node.js 26, TypeScript, Express 5, better-sqlite3, and server-rendered HTML/CSS. No React, no bundler, no external services.
+Small URL shortener: Express 5, TypeScript, Prisma 7 and Supabase Postgres, with server-rendered pages. It runs on Vercel as a single function.
 
-## Requirements
+## Local setup
 
-- Node.js 26 or newer
-- pnpm (tested with pnpm 12)
-
-## Run
+Needs Node.js 26 and pnpm.
 
 ```bash
 pnpm install
+cp .env.example .env   # then fill it in
+pnpm prisma generate
+pnpm db:migrate        # needs DIRECT_URL in the shell, see Migrations
 pnpm dev
 ```
 
 Open http://localhost:4200.
 
-For a production-style start:
+| Script | Purpose |
+| --- | --- |
+| `pnpm dev` | Local server with reload |
+| `pnpm start` | Local server without reload |
+| `pnpm build` | Generate the Prisma client and typecheck; this is the Vercel build |
+| `pnpm typecheck` | TypeScript only |
+| `pnpm smoke` | HTTP checks |
+| `pnpm db:migrate` | Apply pending migrations through `DIRECT_URL` |
+| `pnpm db:check` | Test the real queries against `TEST_DATABASE_URL` |
 
-```bash
-pnpm install --prod
-pnpm start
-```
-
-`pnpm start` runs `node src/index.ts`; Node 26 strips the TypeScript types at runtime, so there is no build step. `pnpm dev` uses `tsx watch` for reloads, and `pnpm smoke` uses `tsx` to run the checks.
-
-## Scripts
-
-| Script | Command | Purpose |
-| --- | --- | --- |
-| `dev` | `tsx watch src/index.ts` | Development server with reload |
-| `start` | `node src/index.ts` | Run the server with Node's native TypeScript support |
-| `typecheck` | `tsc --noEmit` | Strict TypeScript check |
-| `smoke` | `tsx src/smoke.ts` | End-to-end smoke test on a temporary port and database |
+`src/index.ts` is the Vercel entry and never listens. `src/local.ts` is the local server and loads `.env`.
 
 ## Environment variables
 
-| Variable | Default | Description |
+| Variable | Required | Description |
 | --- | --- | --- |
-| `PORT` | `4200` | HTTP port. |
-| `BASE_URL` | unset | Public origin used to build `shortUrl`, for example `https://kisa.example.com`. When unset, the request origin is used. |
-| `ADMIN_TOKEN` | `dev-token` | Token for `GET /api/links`. A startup warning is printed when the default is used. Set this in production. |
-| `DB_PATH` | `./data/links.db` | SQLite file path. The parent directory is created automatically. |
-| `TRUST_PROXY` | unset | Set to `1` when the app sits behind exactly one trusted reverse proxy, so client IP and protocol come from forwarded headers. |
+| `DATABASE_URL` | yes | Supabase transaction pooler, port 6543 |
+| `BASE_URL` | production | Public origin without a path, such as `https://kisa.example.com` |
+| `ADMIN_TOKEN` | production | At least 24 characters; protects the link list |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | to create links | Shared rate limit store |
+| `RATE_LIMIT_IP_KEY` | to create links | Random secret used to hash client IPs |
+| `DIRECT_URL` | operator only | Direct or session connection, port 5432; never set it on Vercel |
+| `TEST_DATABASE_URL` | `db:check` only | Migrated database to test against |
+| `OWN_HOSTS` | no | Other domains that serve this app, comma separated, without `https://` |
+| `PORT` | no | Local port, default 4200 |
+| `HOST` | no | Local bind address, default `127.0.0.1`; `0.0.0.0` exposes the server to your network |
 
-Example (PowerShell):
+Without the Upstash variables and the IP key, creating links answers `503`. Everything else works.
 
-```powershell
-$env:PORT = "4200"
-$env:BASE_URL = "https://kisa.example.com"
-$env:ADMIN_TOKEN = "replace-with-a-long-random-token"
-pnpm dev
-```
+Links to the app's own domains are refused, both when they are created and when they are followed. That covers `BASE_URL` with and without `www`, the project's `vercel.app` domains and everything in `OWN_HOSTS`.
 
-Example (bash):
-
-```bash
-PORT=4200 BASE_URL=https://kisa.example.com ADMIN_TOKEN=replace-me pnpm dev
-```
+Remote database connections always verify the TLS certificate. Supabase's public root CA is included in `src/db.ts` because Node does not trust it by default. `sslmode` in `DATABASE_URL` is ignored.
 
 ## API
 
-All API errors use a stable shape:
+The list examples read `ADMIN_TOKEN` from the shell, not from `.env`, so set it there first.
 
-```json
-{ "error": "invalid_url", "message": "Yalnızca http:// veya https:// adresleri kabul edilir." }
-```
+Errors look like `{ "error": "invalid_url", "message": "..." }`.
 
 ### Create a link
 
 ```bash
-curl -sS -X POST http://localhost:4200/api/links \
+curl -X POST http://localhost:4200/api/links \
   -H 'content-type: application/json' \
-  -d '{"url":"https://example.com/very/long/path?ref=newsletter"}'
+  -d '{"url":"https://example.com/long/path","slug":"my-link"}'
 ```
 
-```json
-{
-  "slug": "aB3dE9",
-  "shortUrl": "http://localhost:4200/aB3dE9"
-}
+```powershell
+$body = @{ url = "https://example.com/long/path"; slug = "my-link" } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "http://localhost:4200/api/links" -ContentType "application/json" -Body $body
 ```
 
-- `201 Created` on success.
-- `url` must be a valid `http://` or `https://` URL (maximum 2048 characters). `javascript:`, `data:`, and URLs containing credentials are rejected with `400 invalid_url`.
-- `slug` is optional. When omitted, a random 6-character base62 slug is generated with collision retries.
-- A supplied slug must match `^[a-zA-Z0-9_-]{3,32}$`. Taken slugs return `409 slug_taken`. The slug `api` is reserved.
-- Requests must use `application/json`; other media types return `415`.
-- Link creation uses an in-memory token bucket with a capacity of 10 that refills at 10 requests per minute per IP. Exhausted clients get `429` with `Retry-After`.
+Returns `201` with `{ "slug": "my-link", "shortUrl": "http://localhost:4200/my-link" }`. `slug` is optional: 3 to 32 letters, digits, `-` or `_`. A taken slug returns `409`, and too many requests return `429` with `Retry-After`.
 
 ### List links
 
 ```bash
-curl -sS "http://localhost:4200/api/links?token=dev-token"
+curl -H "Authorization: Bearer $ADMIN_TOKEN" "http://localhost:4200/api/links?limit=50"
+```
+
+```powershell
+$env:ADMIN_TOKEN = "..."
+Invoke-RestMethod -Uri "http://localhost:4200/api/links?limit=50" -Headers @{ Authorization = "Bearer $env:ADMIN_TOKEN" }
+Remove-Item Env:ADMIN_TOKEN
 ```
 
 ```json
 {
   "links": [
     {
-      "slug": "aB3dE9",
-      "url": "https://example.com/very/long/path?ref=newsletter",
+      "slug": "my-link",
+      "url": "https://example.com/long/path",
       "clicks": 3,
-      "createdAt": "2026-11-19T08:12:08.015Z",
-      "lastClickedAt": "2026-11-19T08:14:31.220Z"
+      "createdAt": "2026-12-24T08:12:08.015Z",
+      "lastClickedAt": null
     }
-  ]
+  ],
+  "nextCursor": "..."
 }
 ```
 
-Links are sorted newest first. `lastClickedAt` is `null` until the first click. A missing or wrong token returns `401`.
+Newest first. `limit` is 1 to 100, default 50. Pass `nextCursor` back as `?cursor=...` for the next page; `null` means the last page.
 
-### Follow a short link
+### Follow a link and see its stats
 
-```bash
-curl -i http://localhost:4200/aB3dE9
+`GET /my-link` redirects with `302`. `GET /my-link+` shows total clicks and the last 14 UTC days.
+
+Clicks count `GET` redirect requests, not unique people: repeat visits and bots count too. `HEAD` requests and browser prefetches are redirected without being counted.
+
+Database queries time out in the app after 5 seconds, but Postgres may still finish and commit them. After a `503`, a link may already exist or a click may already be counted, so check before you retry with the same slug.
+
+## Migrations
+
+Migrations live in `prisma/migrations` and are applied by hand, not by the Vercel build. Prisma reads `DIRECT_URL` from the shell, not from `.env`, and never falls back to `DATABASE_URL`.
+
+```powershell
+$env:DIRECT_URL = "postgresql://..."
+pnpm db:migrate
+Remove-Item Env:DIRECT_URL
 ```
 
-Returns `302` with the validated target in `Location`. Redirects are sent with `Cache-Control: no-store`; click counting happens just after the response is handed off (`setImmediate`) so it does not delay the redirect.
+`db.PROJECT_REF.supabase.co` may need IPv6. If it is unreachable, use the session pooler on port 5432.
 
-### Stats page
+`prisma migrate diff` also needs `DIRECT_URL`. Without it, Prisma 7.10.1 prints nothing and still exits 0.
 
-Open `http://localhost:4200/aB3dE9+` in a browser. The literal trailing `+` is the stats convention; Express 5's path syntax treats wildcard suffixes differently, so a small pattern middleware handles `/{slug}+` instead of relying on the old `/:slug+` form.
+Both tables and Prisma's `_prisma_migrations` have row level security enabled with no policies, and Supabase's `anon` and `authenticated` roles have no privileges on them. The app must connect as the role that ran the migrations. The database time zone must stay UTC, which is the Supabase default.
 
-The page shows the slug, target, total clicks, creation time, last click time, and an inline SVG sparkline of clicks per UTC day for the last 14 days. It is fully server-rendered, uses no chart library, and escapes all stored values.
+## Deploy
 
-Unknown slugs and routes return a Turkish `404` page.
+1. Import the repository in Vercel and set the runtime variables. Also set `ENABLE_EXPERIMENTAL_COREPACK=1` so that the build uses the pnpm version pinned in `package.json`.
+2. Apply new migrations with `pnpm db:migrate`.
+3. Push to the production branch. Vercel builds and deploys it to `fra1`.
 
-## Storage
+Give previews their own `DATABASE_URL`, or they will write to the production database.
 
-`data/links.db` is created on first start, with WAL mode and a busy timeout.
+## Roll back
+
+Use Instant Rollback in the Vercel dashboard, or revert the commit and push. This does not undo migrations, so keep each migration compatible with the previous release and fix schema mistakes with a new migration.
+
+## Take down a bad link
+
+Run this in the Supabase SQL editor:
 
 ```sql
-CREATE TABLE links (
-  slug TEXT PRIMARY KEY,
-  url TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  clicks INTEGER NOT NULL DEFAULT 0,
-  last_clicked_at INTEGER
-);
-
-CREATE TABLE clicks_by_day (
-  slug TEXT NOT NULL,
-  day TEXT NOT NULL,           -- YYYY-MM-DD (UTC)
-  count INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (slug, day)
-);
+DELETE FROM links WHERE slug = 'bad-slug';
 ```
 
-Both the total and the daily counter are updated in one transaction. A click may appear in the list/stats a few milliseconds after the redirect because the write is deferred.
+The link stops working immediately and its daily stats are deleted with it. The slug becomes available again. To keep it blocked, point it at a safe page instead:
 
-## Security notes
-
-- Only `http:` and `https:` targets are stored and redirected to; stored URLs are re-validated before redirect as defense in depth.
-- All HTML output is escaped, including the stats page target URL.
-- SQL uses prepared statements throughout.
-- Admin tokens are compared in constant time with SHA-256 hashes.
-- Responses set `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, and a restrictive CSP.
-- The admin token is passed in the query string because that is the v1 contract. Query strings can land in proxy access logs, so redact `token` at the proxy or disable query logging for `/api/links`.
-
-## Smoke test
-
-```bash
-pnpm smoke
+```sql
+UPDATE links SET url = 'https://example.com/removed' WHERE slug = 'bad-slug';
 ```
-
-The script boots the app on port `0` (an ephemeral localhost port) with a temporary SQLite database, then:
-
-1. creates a link and checks the generated 6-character base62 slug and `shortUrl`;
-2. requests the short link twice with `redirect: "manual"`, asserting `302` and the exact `Location`;
-3. polls the list API until the click count reaches 2;
-4. checks the stats page renders and escapes the target URL;
-5. rejects `javascript:` and `data:` targets with `400`;
-6. checks custom slugs, duplicate slugs, token protection, and the Turkish `404` page;
-7. exhausts the per-IP creation limit and asserts a `429` with `Retry-After`.
-
-It uses only loopback networking and cleans up the temporary database and server. Exit code `0` means every assertion passed.
-
-## Deployment note
-
-SQLite and the in-memory rate limiter make this a single-process application:
-
-- Deploy to a Node 26 host with a persistent, writable volume mounted at `data/` (or point `DB_PATH` at one). Do not use an ephemeral/serverless filesystem or scale to multiple instances that each write their own database.
-- Put the app behind an HTTPS reverse proxy. Set `ADMIN_TOKEN` to a long random value, set `BASE_URL` to the public origin, and set `TRUST_PROXY=1` if the proxy is the only hop. Make sure the proxy forwards `Host` and `X-Forwarded-Proto`.
-- Run `pnpm install --prod` and `pnpm start` under a process manager (systemd, pm2, Docker, and so on).
-- Back up `data/links.db` together with its `-wal` and `-shm` files, or use SQLite's online backup mechanism.
-- Point the platform health check at `GET /`, which returns the landing page with `200`.
-- The rate limit resets on restart and is per process. If you later need multiple instances, move storage to a shared database and rate limiting to a shared store.
-
-## Docker deployment
-
-The repository includes `Dockerfile`, `.dockerignore`, and `docker-compose.yml`. The image is based on `node:26-slim`, sets `NODE_ENV=production`, and runs as the non-root `node` user (UID 1000). No secrets are baked into the image.
-
-```bash
-cat > .env <<'EOF'
-ADMIN_TOKEN=replace-with-a-long-random-token
-BASE_URL=https://kisa.example.com
-TRUST_PROXY=1
-EOF
-
-docker compose up -d --build
-docker compose logs -f app
-```
-
-- Published port: `4200` only.
-- Required environment: `ADMIN_TOKEN` (the compose file uses `${ADMIN_TOKEN:?...}` and stops if it is unset). Set `BASE_URL` to the public origin; set `TRUST_PROXY=1` when exactly one trusted reverse proxy is in front.
-- Persistence: the host `./data` directory is bind-mounted at `/app/data`, where `links.db`, `links.db-wal`, and `links.db-shm` live. Back up all three together. On Linux, create the directory with UID 1000 ownership: `mkdir -p data && sudo chown -R 1000:1000 data`.
-- Health check: `GET /` on port 4200 (the app has no dedicated health route).
-- Reverse proxy: terminate TLS and forward to the container on port 4200. A commented Caddy example is included in `docker-compose.yml`. Keep this at one instance; SQLite and the in-memory rate limiter are single-process.
-- Stop with `docker compose down` (the volume survives).

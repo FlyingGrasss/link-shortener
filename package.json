@@ -2,26 +2,35 @@
   "name": "link-shortener",
   "version": "1.0.0",
   "private": true,
-  "description": "Small self-contained URL shortener with SQLite storage",
+  "description": "Small URL shortener on Express, Prisma and Supabase Postgres",
   "type": "module",
+  "packageManager": "pnpm@12.16.1",
   "engines": {
-    "node": ">=26"
+    "node": "26.x"
   },
   "scripts": {
-    "dev": "tsx watch src/index.ts",
-    "start": "node src/index.ts",
+    "dev": "tsx watch src/local.ts",
+    "start": "node src/local.ts",
+    "build": "prisma generate && tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "smoke": "tsx src/smoke.ts"
+    "smoke": "tsx src/smoke.ts",
+    "db:migrate": "prisma migrate deploy",
+    "db:check": "tsx src/db-check.ts"
   },
   "dependencies": {
-    "better-sqlite3": "^13.2.0",
-    "express": "^5.3.0"
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "@upstash/ratelimit": "^2.2.4",
+    "@upstash/redis": "^1.41.1",
+    "express": "^5.3.0",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^9.6.0",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
     "playwright": "^1.65.1",
+    "prisma": "7.10.1",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   }

@@ -1,5 +1,6 @@
-import type { LinkRow } from "./db.ts";
-import { lastUtcDays } from "./time.ts";
+import { createHash } from "node:crypto";
+import type { LinkRecord } from "./contracts.ts";
+import { isSafeRedirectUrl } from "./url.ts";
 
 const SITE_NAME = "kısa";
 
@@ -260,8 +261,18 @@ const LANDING_SCRIPT = `
       setStatus("Kopyalanamadı; bağlantıyı seçip elle kopyalayın.", "error");
     }
   });
+
+  submitButton.disabled = false;
 })();
 `;
+
+/** CSP sources for the inline blocks; layout() must emit both strings unchanged. */
+export const STYLE_HASH = cspHash(STYLES);
+export const SCRIPT_HASH = cspHash(LANDING_SCRIPT);
+
+function cspHash(content: string): string {
+  return `sha256-${createHash("sha256").update(content).digest("base64")}`;
+}
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => {
@@ -307,9 +318,9 @@ function siteHeader(action = ""): string {
   </header>`;
 }
 
-function formatDateTime(epoch: number | null): string {
-  if (epoch === null) return "Henüz tıklanmadı";
-  return `${dateTimeFormatter.format(new Date(epoch))} UTC`;
+function formatDateTime(date: Date | null): string {
+  if (date === null) return "Henüz tıklanmadı";
+  return `${dateTimeFormatter.format(date)} UTC`;
 }
 
 function formatShortDate(day: string): string {
@@ -330,15 +341,15 @@ export function landingPage(): string {
       <form id="create-form" novalidate>
         <div class="field">
           <label for="url">Hedef bağlantı</label>
-          <input id="url" name="url" type="url" inputmode="url" autocomplete="url" placeholder="https://example.com/uzun-adres" required aria-describedby="url-help form-status">
+          <input id="url" type="url" inputmode="url" autocomplete="url" placeholder="https://example.com/uzun-adres" required aria-describedby="url-help form-status">
           <p id="url-help" class="help">http:// veya https:// ile başlayan tam adres.</p>
         </div>
         <div class="field">
           <label for="slug">İsteğe bağlı kısa ad</label>
-          <input id="slug" name="slug" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="ornek-ad" aria-describedby="slug-help form-status">
+          <input id="slug" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="ornek-ad" aria-describedby="slug-help form-status">
           <p id="slug-help" class="help">3–32 karakter; harf, rakam, tire ve alt çizgi.</p>
         </div>
-        <button id="submit" type="submit">Kısalt</button>
+        <button id="submit" type="submit" disabled>Kısalt</button>
       </form>
       <p id="form-status" class="status" role="status" aria-live="polite"></p>
     </section>
@@ -365,8 +376,7 @@ export function landingPage(): string {
   });
 }
 
-function sparkline(daily: Map<string, number>): string {
-  const days = lastUtcDays(14);
+function sparkline(daily: Map<string, number>, days: string[]): string {
   const points = days.map((day) => ({ day, count: daily.get(day) ?? 0 }));
   const total = points.reduce((sum, point) => sum + point.count, 0);
   const peak = points.reduce((max, point) => Math.max(max, point.count), 0);
@@ -408,12 +418,18 @@ function sparkline(daily: Map<string, number>): string {
   </figure>`;
 }
 
-export function statsPage(link: LinkRow, daily: Map<string, number>): string {
+/** `days` are the 14 UTC day keys to chart, oldest first. */
+export function statsPage(link: LinkRecord, daily: Map<string, number>, days: string[]): string {
+  const target = escapeHtml(link.url);
+  const targetHtml = isSafeRedirectUrl(link.url)
+    ? `<a href="${target}" target="_blank" rel="noopener noreferrer nofollow">${target}</a>`
+    : target;
+
   const body = `${siteHeader('<a class="nav-link" href="/">Yeni bağlantı</a>')}
   <main>
     <p class="eyebrow">Bağlantı istatistikleri</p>
     <h1 class="slug-title">/${escapeHtml(link.slug)}</h1>
-    <p class="target"><span>Hedef</span><a href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer nofollow">${escapeHtml(link.url)}</a></p>
+    <p class="target"><span>Hedef</span>${targetHtml}</p>
 
     <dl class="metrics">
       <div class="metric">
@@ -422,11 +438,11 @@ export function statsPage(link: LinkRow, daily: Map<string, number>): string {
       </div>
       <div class="metric">
         <dt>Oluşturulma</dt>
-        <dd class="date">${escapeHtml(formatDateTime(link.created_at))}</dd>
+        <dd class="date">${escapeHtml(formatDateTime(link.createdAt))}</dd>
       </div>
       <div class="metric">
         <dt>Son tıklama</dt>
-        <dd class="date">${escapeHtml(formatDateTime(link.last_clicked_at))}</dd>
+        <dd class="date">${escapeHtml(formatDateTime(link.lastClickedAt))}</dd>
       </div>
     </dl>
 
@@ -435,7 +451,7 @@ export function statsPage(link: LinkRow, daily: Map<string, number>): string {
         <h2 id="spark-title">Son 14 gün</h2>
         <p>Tüm zamanlar: <strong>${numberFormatter.format(link.clicks)}</strong> tıklama</p>
       </div>
-      ${sparkline(daily)}
+      ${sparkline(daily, days)}
     </section>
 
     <div class="actions">
@@ -461,6 +477,21 @@ export function notFoundPage(): string {
 
   return layout({
     title: "Bağlantı bulunamadı — kısa",
+    body,
+  });
+}
+
+export function serviceUnavailablePage(): string {
+  const body = `${siteHeader()}
+  <main>
+    <p class="eyebrow">503</p>
+    <h1>Hizmet şu anda kullanılamıyor</h1>
+    <p class="lede">Geçici bir sorun var. Lütfen birkaç saniye sonra tekrar deneyin.</p>
+    <a class="button" href="/">Ana sayfaya dön</a>
+  </main>`;
+
+  return layout({
+    title: "Hizmet kullanılamıyor — kısa",
     body,
   });
 }
