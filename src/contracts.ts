@@ -22,10 +22,16 @@ export interface LinkStats {
 /** Every method rejects when the database is unavailable. */
 export interface LinkRepository {
   /** Resolves false only when the slug is already taken. */
-  insertLink(link: { slug: string; url: string }): Promise<boolean>;
+  insertLink(link: { slug: string; url: string; deleteKeyHash: string }): Promise<boolean>;
+  /** Atomic. Resolves false when no link has both this slug and this hash. */
+  deleteLink(slug: string, deleteKeyHash: string): Promise<boolean>;
   getLink(slug: string): Promise<LinkRecord | null>;
-  /** Atomically bumps the total and the UTC day bucket. Resolves false when the link is gone. */
-  recordClick(slug: string, at: Date): Promise<boolean>;
+  /**
+   * Atomically bumps the total and the UTC day bucket. Resolves false when no
+   * link has both this slug and this URL, because a slug can be deleted and
+   * reused after it was read.
+   */
+  recordClick(slug: string, url: string, at: Date): Promise<boolean>;
   /** Reads the link and its buckets for the inclusive UTC day range. */
   getStats(slug: string, firstDay: string, lastDay: string): Promise<LinkStats | null>;
   /** Newest first, then slug ascending. */

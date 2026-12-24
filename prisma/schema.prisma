@@ -17,6 +17,8 @@ model Link {
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   clicks        BigInt    @default(0)
   lastClickedAt DateTime? @map("last_clicked_at") @db.Timestamptz(3)
+  /// SHA-256 hex of the creator's delete key; null means the key route cannot delete it.
+  deleteKeyHash String?   @map("delete_key_hash") @db.VarChar(64)
 
   days ClickByDay[]
 

@@ -34,7 +34,7 @@ const STYLES = `
   --success: #15803d;
 }
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
+html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
 body {
   margin: 0;
   background: var(--page);
@@ -92,6 +92,8 @@ button, .button {
 button:hover, .button:hover { background: #27272a; }
 button.secondary, .button.secondary { background: #fff; color: var(--text); border-color: var(--border); }
 button.secondary:hover, .button.secondary:hover { background: var(--subtle); }
+button.danger { background: var(--danger); }
+button.danger:hover { background: #991b1b; }
 button:disabled { opacity: .55; cursor: not-allowed; }
 .status { min-height: 1.5rem; margin: .875rem 0 0; font-size: .875rem; }
 .status.error { color: var(--danger); }
@@ -102,6 +104,23 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .result-row { display: flex; gap: .5rem; align-items: stretch; }
 .result-row input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .875rem; background: #fff; }
 .actions { display: flex; flex-wrap: wrap; gap: .625rem; margin-top: 1.5rem; }
+.links { margin-top: 1.25rem; }
+.links h2:focus { outline: none; }
+.link-list { margin: 1rem 0 0; padding: 0; list-style: none; }
+.link-item { display: flex; align-items: center; gap: 1rem; padding: .875rem 0; border-top: 1px solid var(--border); }
+.link-item:last-child { padding-bottom: 0; }
+.link-text { flex: 1; min-width: 0; }
+.link-short { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .875rem; font-weight: 600; overflow-wrap: anywhere; }
+.link-target { margin: .125rem 0 0; overflow: hidden; color: var(--muted); font-size: .8125rem; text-overflow: ellipsis; white-space: nowrap; }
+.link-stats { font-size: .8125rem; }
+html:has(dialog[open]) { overflow: hidden; }
+dialog { width: calc(100% - 2.5rem); max-width: 28rem; padding: 1.25rem; border: 1px solid var(--border); border-radius: .75rem; background: #fff; color: var(--text); box-shadow: 0 12px 32px rgb(0 0 0 / .16); }
+dialog:focus { outline: none; }
+dialog::backdrop { background: rgb(24 24 27 / .45); }
+dialog p { margin: .75rem 0 0; font-size: .9375rem; }
+dialog strong { overflow-wrap: anywhere; }
+dialog .status { min-height: 0; font-size: .875rem; }
+dialog .actions { justify-content: flex-end; margin-top: 1.25rem; }
 .target { margin: 0 0 1.5rem; color: var(--muted); overflow-wrap: anywhere; }
 .target span { display: inline-block; margin-right: .375rem; color: var(--text); font-size: .8125rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
 .slug-title { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: clamp(1.5rem, 5vw, 2rem); overflow-wrap: anywhere; }
@@ -146,9 +165,294 @@ const LANDING_SCRIPT = `
   var shortLink = document.getElementById("short-link");
   var copyButton = document.getElementById("copy");
 
+  var saveNote = document.getElementById("save-note");
+  var linksSection = document.getElementById("links");
+  var linksTitle = document.getElementById("links-title");
+  var linkList = document.getElementById("link-list");
+  var linksStatus = document.getElementById("links-status");
+  var dialog = document.getElementById("delete-dialog");
+  var deleteTarget = document.getElementById("delete-target");
+  var deleteError = document.getElementById("delete-error");
+  var cancelButton = document.getElementById("delete-cancel");
+  var confirmButton = document.getElementById("delete-confirm");
+
   if (!form || !urlInput || !slugInput || !submitButton || !status || !result || !shortInput || !shortLink || !copyButton) {
     return;
   }
+  if (!saveNote || !linksSection || !linksTitle || !linkList || !linksStatus || !dialog || !deleteTarget || !deleteError || !cancelButton || !confirmButton) {
+    return;
+  }
+
+  // One storage key per link, so tabs never overwrite each other's entries.
+  var STORAGE_PREFIX = "kisa.link.v1.";
+  var DELETE_TIMEOUT_MS = 20000;
+  // Entries that could not be stored; they last until the page closes.
+  var unsaved = [];
+  // Storage keys of finished entries, in case removing them from storage fails.
+  var finished = new Set();
+  var shownKey = null;
+  var selected = null;
+  var deleting = false;
+
+  function isHttpUrl(value) {
+    if (typeof value !== "string") return false;
+    try {
+      var protocol = new URL(value).protocol;
+      return protocol === "http:" || protocol === "https:";
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function isEntry(value) {
+    return typeof value === "object" && value !== null &&
+      typeof value.slug === "string" && /^[a-zA-Z0-9_-]{3,32}$/.test(value.slug) &&
+      typeof value.deleteKey === "string" && /^[a-zA-Z0-9_-]{43}$/.test(value.deleteKey) &&
+      isHttpUrl(value.url) &&
+      Number.isSafeInteger(value.createdAt) && value.createdAt > 0;
+  }
+
+  function storageKey(entry) {
+    return STORAGE_PREFIX + entry.slug + "." + entry.createdAt;
+  }
+
+  // The address is always built here; stored text never becomes a link.
+  function shortUrlOf(entry) {
+    return window.location.origin + "/" + entry.slug;
+  }
+
+  function readStored(key) {
+    try {
+      var value = JSON.parse(window.localStorage.getItem(key));
+      return isEntry(value) && storageKey(value) === key ? value : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function listEntries() {
+    var keys = [];
+    try {
+      keys = Object.keys(window.localStorage);
+    } catch (error) {
+      keys = [];
+    }
+    return keys
+      .filter(function (key) {
+        return key.startsWith(STORAGE_PREFIX) && !finished.has(key);
+      })
+      .map(readStored)
+      .filter(Boolean)
+      .concat(unsaved)
+      .sort(function (a, b) {
+        return b.createdAt - a.createdAt;
+      });
+  }
+
+  // Returns the note to show, or an empty string when the entry was stored.
+  function saveEntry(entry) {
+    if (!isEntry(entry)) return "Silme anahtarı alınamadı; bu bağlantı bu tarayıcıdan silinemez.";
+    try {
+      window.localStorage.setItem(storageKey(entry), JSON.stringify(entry));
+      return "";
+    } catch (error) {
+      unsaved.push(entry);
+      return "Bu tarayıcıya kaydedilemedi; bağlantıyı yalnızca bu sayfayı kapatana veya yenileyene kadar silebilirsiniz.";
+    }
+  }
+
+  // Returns false when the entry is still in storage and may show up again.
+  function removeEntry(entry) {
+    var key = storageKey(entry);
+    finished.add(key);
+    if (unsaved.includes(entry)) {
+      unsaved = unsaved.filter(function (other) {
+        return other !== entry;
+      });
+      return true;
+    }
+    try {
+      window.localStorage.removeItem(key);
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function createLink(href, text, className) {
+    var link = document.createElement("a");
+    link.href = href;
+    link.textContent = text;
+    link.className = className;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    return link;
+  }
+
+  function createItem(entry) {
+    var shortUrl = shortUrlOf(entry);
+    var item = document.createElement("li");
+    item.className = "link-item";
+
+    var text = document.createElement("div");
+    text.className = "link-text";
+    var target = document.createElement("p");
+    target.className = "link-target";
+    target.textContent = entry.url;
+    target.title = entry.url;
+    var stats = createLink(shortUrl + "+", "İstatistikler", "link-stats");
+    stats.setAttribute("aria-label", "İstatistikler: " + shortUrl);
+    text.append(createLink(shortUrl, shortUrl, "link-short"), target, stats);
+
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = "Sil";
+    button.dataset.key = storageKey(entry);
+    button.setAttribute("aria-label", "Sil: " + shortUrl);
+    button.addEventListener("click", function () {
+      openDialog(entry);
+    });
+
+    item.append(text, button);
+    return item;
+  }
+
+  function findDeleteButton(key) {
+    return Array.from(linkList.querySelectorAll("button")).find(function (button) {
+      return button.dataset.key === key;
+    });
+  }
+
+  function renderLinks() {
+    var entries = listEntries();
+    var active = document.activeElement;
+    var focusedKey = active && linkList.contains(active) ? active.dataset.key : undefined;
+    linkList.replaceChildren.apply(linkList, entries.map(createItem));
+    linksSection.hidden = entries.length === 0;
+    // Another tab may redraw the list while one of its buttons has focus.
+    var button = focusedKey ? findDeleteButton(focusedKey) : undefined;
+    if (button) button.focus();
+  }
+
+  function setLinksStatus(message, kind) {
+    linksStatus.textContent = message;
+    linksStatus.className = kind ? "status " + kind : "status";
+  }
+
+  function setDeleting(value) {
+    deleting = value;
+    cancelButton.disabled = value;
+    confirmButton.disabled = value;
+    confirmButton.textContent = value ? "Siliniyor…" : "Sil";
+    dialog.setAttribute("aria-busy", String(value));
+    // Disabled buttons lose focus, so the dialog itself holds it meanwhile.
+    if (value) dialog.focus();
+  }
+
+  function openDialog(entry) {
+    if (deleting || dialog.open) return;
+    selected = entry;
+    deleteTarget.textContent = shortUrlOf(entry);
+    deleteError.textContent = "";
+    setLinksStatus("", "");
+    dialog.showModal();
+    cancelButton.focus();
+  }
+
+  function focusAfterDialog(entry) {
+    var button = findDeleteButton(storageKey(entry));
+    if (button) button.focus();
+    else if (!linksSection.hidden) linksTitle.focus();
+    else urlInput.focus();
+  }
+
+  function finishDelete(entry, message, kind) {
+    if (!removeEntry(entry)) {
+      message += " (Tarayıcıdaki kaydı kaldırılamadı; sayfa yenilenince listede yeniden görünebilir.)";
+    }
+    if (shownKey === storageKey(entry)) {
+      result.hidden = true;
+      shownKey = null;
+      setStatus("", "");
+    }
+    renderLinks();
+    setDeleting(false);
+    if (dialog.open) dialog.close();
+    else focusAfterDialog(entry);
+    setLinksStatus(message, kind);
+  }
+
+  // Resolves to the HTTP status, or 0 when no answer arrived.
+  async function requestDelete(entry) {
+    var controller = new AbortController();
+    var timer = setTimeout(function () {
+      controller.abort();
+    }, DELETE_TIMEOUT_MS);
+    try {
+      var response = await fetch("/api/links/" + encodeURIComponent(entry.slug), {
+        method: "DELETE",
+        headers: { "X-Delete-Key": entry.deleteKey },
+        signal: controller.signal
+      });
+      return response.status;
+    } catch (error) {
+      return 0;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  confirmButton.addEventListener("click", async function () {
+    if (deleting || !selected) return;
+    var entry = selected;
+    deleteError.textContent = "";
+    setDeleting(true);
+
+    var code = await requestDelete(entry);
+    if (code === 204) {
+      finishDelete(entry, "Bağlantı silindi: " + shortUrlOf(entry), "success");
+      return;
+    }
+    if (code === 404) {
+      finishDelete(entry, "Bağlantı bulunamadı veya artık bu tarayıcıdan yönetilemiyor; listeden kaldırıldı: " + shortUrlOf(entry), "");
+      return;
+    }
+
+    setDeleting(false);
+    var message = code === 0
+      ? "Sunucuya ulaşılamadı. Lütfen tekrar deneyin."
+      : "Bağlantı silinemedi. Lütfen biraz sonra tekrar deneyin.";
+    if (dialog.open) {
+      deleteError.textContent = message;
+      confirmButton.focus();
+    } else {
+      setLinksStatus(message, "error");
+    }
+  });
+
+  cancelButton.addEventListener("click", function () {
+    if (!deleting) dialog.close();
+  });
+
+  dialog.addEventListener("cancel", function (event) {
+    if (deleting) event.preventDefault();
+  });
+
+  // Browsers may skip the cancel event on a repeated Escape.
+  document.addEventListener("keydown", function (event) {
+    if (deleting && event.key === "Escape") event.preventDefault();
+  }, true);
+
+  dialog.addEventListener("close", function () {
+    var entry = selected;
+    selected = null;
+    if (entry) focusAfterDialog(entry);
+  });
+
+  window.addEventListener("storage", function (event) {
+    if (event.key === null || event.key.startsWith(STORAGE_PREFIX)) renderLinks();
+  });
 
   function setStatus(message, kind) {
     status.textContent = message;
@@ -233,6 +537,18 @@ const LANDING_SCRIPT = `
 
       shortInput.value = data.shortUrl;
       shortLink.href = data.shortUrl;
+      var entry = {
+        slug: data.slug,
+        url: target,
+        deleteKey: data.deleteKey,
+        createdAt: Date.now()
+      };
+      var note = saveEntry(entry);
+      shownKey = storageKey(entry);
+      saveNote.textContent = note;
+      saveNote.hidden = note === "";
+      setLinksStatus("", "");
+      renderLinks();
       result.hidden = false;
       setStatus("Kısa bağlantınız hazır.", "success");
       copyButton.focus();
@@ -262,6 +578,7 @@ const LANDING_SCRIPT = `
     }
   });
 
+  renderLinks();
   submitButton.disabled = false;
 })();
 `;
@@ -359,10 +676,29 @@ export function landingPage(): string {
       <label for="short-url">Kısa bağlantı</label>
       <div class="result-row">
         <input id="short-url" type="text" readonly>
-        <button id="copy" class="secondary" type="button">Kopyala</button>
+        <button id="copy" class="secondary" type="button" aria-describedby="save-note">Kopyala</button>
       </div>
       <p class="help"><a id="short-link" href="/" target="_blank" rel="noopener noreferrer">Bağlantıyı aç</a></p>
+      <p id="save-note" class="help" hidden></p>
     </section>
+
+    <p id="links-status" class="status" role="status" aria-live="polite"></p>
+
+    <section id="links" class="card links" hidden aria-labelledby="links-title">
+      <h2 id="links-title" tabindex="-1">Bu tarayıcıdaki bağlantılarınız</h2>
+      <p class="help">Bağlantılar yalnızca bu tarayıcıdan silinebilir; tarayıcı verilerini temizlerseniz bu imkân kaybolur.</p>
+      <ul id="link-list" class="link-list" role="list"></ul>
+    </section>
+
+    <dialog id="delete-dialog" tabindex="-1" aria-labelledby="delete-title" aria-describedby="delete-text">
+      <h2 id="delete-title">Bağlantı silinsin mi?</h2>
+      <p id="delete-text"><strong id="delete-target"></strong> kalıcı olarak çalışmayı durdurur ve istatistikleri silinir.</p>
+      <p id="delete-error" class="status error" role="alert"></p>
+      <div class="actions">
+        <button id="delete-cancel" class="secondary" type="button" autofocus>Vazgeç</button>
+        <button id="delete-confirm" class="danger" type="button">Sil</button>
+      </div>
+    </dialog>
 
     <noscript>
       <p class="notice">Formu kullanmak için tarayıcınızda JavaScript etkin olmalı.</p>

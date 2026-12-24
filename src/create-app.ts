@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import type { CreateAppOptions, LimitDecision, LinkCursor, LinkRecord } from "./contracts.ts";
@@ -21,6 +21,9 @@ const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 100;
 const STATS_DAYS = 14;
 const UNAVAILABLE_RETRY_SECONDS = 5;
+const DELETE_KEY_BYTES = 32;
+/** 32 bytes as unpadded base64url. */
+const DELETE_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
@@ -143,10 +146,12 @@ export function createApp(options: CreateAppOptions): express.Express {
 
       const { url } = urlResult;
       const slugValue = body.slug;
+      const deleteKey = randomBytes(DELETE_KEY_BYTES).toString("base64url");
+      const deleteKeyHash = hashDeleteKey(deleteKey);
       let slug: string | null;
 
       if (slugValue === undefined || slugValue === null) {
-        slug = await insertWithGeneratedSlug(url);
+        slug = await insertWithGeneratedSlug(url, deleteKeyHash);
         if (slug === null) {
           logEvent(res, "slug_generation_failed");
           res.status(500).json({
@@ -173,7 +178,10 @@ export function createApp(options: CreateAppOptions): express.Express {
           return;
         }
 
-        if (!(await fromDatabase(() => repository.insertLink({ slug: slugValue, url })))) {
+        const inserted = await fromDatabase(() =>
+          repository.insertLink({ slug: slugValue, url, deleteKeyHash }),
+        );
+        if (!inserted) {
           res.status(409).json({
             error: "slug_taken",
             message: "Bu kısa ad kullanılıyor. Başka bir ad deneyin.",
@@ -184,14 +192,20 @@ export function createApp(options: CreateAppOptions): express.Express {
         slug = slugValue;
       }
 
-      res.status(201).json({ slug, shortUrl: `${options.baseUrl}/${slug}` });
+      // The only time the key is ever sent; the database keeps just its hash.
+      res.status(201).json({ slug, shortUrl: `${options.baseUrl}/${slug}`, deleteKey });
     },
   );
 
-  async function insertWithGeneratedSlug(url: string): Promise<string | null> {
+  async function insertWithGeneratedSlug(
+    url: string,
+    deleteKeyHash: string,
+  ): Promise<string | null> {
     for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt += 1) {
       const slug = generateSlug();
-      if (await fromDatabase(() => repository.insertLink({ slug, url }))) return slug;
+      if (await fromDatabase(() => repository.insertLink({ slug, url, deleteKeyHash }))) {
+        return slug;
+      }
     }
     return null;
   }
@@ -240,6 +254,37 @@ export function createApp(options: CreateAppOptions): express.Express {
     });
   });
 
+  // No rate limit: a 256-bit key cannot be guessed.
+  app.delete("/api/links/:slug", routeLabel("delete"), async (req, res) => {
+    const { slug } = req.params;
+    const deleteKey = req.get("x-delete-key");
+    const deleted =
+      typeof slug === "string" &&
+      SLUG_PATTERN.test(slug) &&
+      deleteKey !== undefined &&
+      DELETE_KEY_PATTERN.test(deleteKey) &&
+      (await fromDatabase(() => repository.deleteLink(slug, hashDeleteKey(deleteKey))));
+
+    if (!deleted) {
+      // One answer for every cause, so it never reveals whether the link exists.
+      res.status(404).json({
+        error: "not_found",
+        message: "Bağlantı bulunamadı veya silme anahtarı geçersiz.",
+      });
+      return;
+    }
+
+    res.status(204).end();
+  });
+
+  app.all("/api/links/:slug", (_req, res) => {
+    res.setHeader("Allow", "DELETE");
+    res.status(405).json({
+      error: "method_not_allowed",
+      message: "Bu metot desteklenmiyor.",
+    });
+  });
+
   app.use("/api", (_req, res) => {
     res.status(404).json({
       error: "not_found",
@@ -277,7 +322,10 @@ export function createApp(options: CreateAppOptions): express.Express {
 
     // Awaited before responding: a serverless instance may freeze right after.
     if (req.method !== "HEAD" && !isPrefetch(req)) {
-      const counted = await fromDatabase(() => repository.recordClick(link.slug, new Date()));
+      const counted = await fromDatabase(() =>
+        repository.recordClick(link.slug, link.url, new Date()),
+      );
+      // Deleted, or deleted and reused, since it was read: the old URL is stale.
       if (!counted) {
         sendNotFound(res);
         return;
@@ -449,6 +497,11 @@ function decodeCursor(raw: unknown): LinkCursor | null {
 
 function readBearerToken(req: Request): string | null {
   return /^Bearer +(\S+)$/i.exec(req.headers.authorization ?? "")?.[1] ?? null;
+}
+
+/** A plain hash is enough: the key is random, so there is nothing to brute-force. */
+function hashDeleteKey(deleteKey: string): string {
+  return createHash("sha256").update(deleteKey).digest("hex");
 }
 
 function tokensMatch(provided: string, expected: string): boolean {

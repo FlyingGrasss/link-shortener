@@ -93,6 +93,9 @@ function createCheckedRedis(
     retry: false,
     enableTelemetry: false,
     enableAutoPipelining: false,
+    // Integers already arrive as JSON numbers. Parsing would also turn numeric
+    // strings into numbers and hide a malformed reply from the check below.
+    automaticDeserialization: false,
   });
   const { eval: runScript, evalsha: runCachedScript } = redis;
 

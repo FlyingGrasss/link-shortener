@@ -48,6 +48,8 @@ function checkEqual(actual: unknown, expected: unknown, message: string): void {
 class FakeRepository implements LinkRepository {
   readonly links = new Map<string, LinkRecord>();
   readonly daily = new Map<string, Map<string, number>>();
+  /** Seeded links have no entry, like links from before delete keys existed. */
+  readonly deleteKeyHashes = new Map<string, string>();
   down = false;
   insertCalls = 0;
 
@@ -59,12 +61,21 @@ class FakeRepository implements LinkRepository {
     }
   }
 
-  async insertLink({ slug, url }: { slug: string; url: string }): Promise<boolean> {
+  async insertLink(link: Parameters<LinkRepository["insertLink"]>[0]): Promise<boolean> {
     this.insertCalls += 1;
     this.assertUp();
-    if (this.links.has(slug)) return false;
-    this.seed(slug, url, new Date());
+    if (this.links.has(link.slug)) return false;
+    this.seed(link.slug, link.url, new Date());
+    this.deleteKeyHashes.set(link.slug, link.deleteKeyHash);
     return true;
+  }
+
+  async deleteLink(slug: string, deleteKeyHash: string): Promise<boolean> {
+    this.assertUp();
+    if (this.deleteKeyHashes.get(slug) !== deleteKeyHash) return false;
+    this.deleteKeyHashes.delete(slug);
+    this.daily.delete(slug);
+    return this.links.delete(slug);
   }
 
   seed(slug: string, url: string, createdAt: Date): void {
@@ -76,12 +87,12 @@ class FakeRepository implements LinkRepository {
     return this.links.get(slug) ?? null;
   }
 
-  async recordClick(slug: string, at: Date): Promise<boolean> {
+  async recordClick(slug: string, url: string, at: Date): Promise<boolean> {
     // Slow on purpose: the count is only exact if the redirect awaits it.
     await new Promise((resolve) => setTimeout(resolve, 20));
     this.assertUp();
     const link = this.links.get(slug);
-    if (!link) return false;
+    if (!link || link.url !== url) return false;
     link.clicks += 1;
     link.lastClickedAt = at;
     const days = this.daily.get(slug) ?? new Map<string, number>();
@@ -263,7 +274,7 @@ async function testCreateAndRedirect(): Promise<void> {
       `${BASE_URL}/${slug}`,
       "shortUrl BASE_URL kullanıyor, sahte Host yok sayılıyor",
     );
-    checkEqual(Object.keys(created.json).join(), "slug,shortUrl", "201 yanıt biçimi korunuyor");
+    checkEqual(Object.keys(created.json).join(), "slug,shortUrl,deleteKey", "201 yanıt biçimi doğru");
 
     for (const attempt of [1, 2]) {
       const redirect = await client.send(`/${slug}`);
@@ -441,6 +452,128 @@ async function testLimiterAndOutages(): Promise<void> {
     for (const secret of ["secret", "example.com", "203.0.113.7", ADMIN_TOKEN, "canli"]) {
       check(!logs.includes(secret), "Log gizli veya kişisel veri içermiyor");
     }
+  });
+}
+
+async function testDelete(): Promise<void> {
+  console.log("\nSilme");
+  await withApp({ indexable: true }, async ({ client, repository, limiter }) => {
+    const remove = (path: string, key?: string): Promise<Reply> =>
+      client.send(`/api/links/${path}`, {
+        method: "DELETE",
+        headers: key === undefined ? {} : { "x-delete-key": key },
+      });
+
+    repository.seed("eski-link", TARGET_URL, new Date());
+    const created = await client.create({ url: TARGET_URL, slug: "silinecek" });
+    const other = await client.create({ url: TARGET_URL, slug: "kalacak" });
+    const key = String(created.json.deleteKey);
+    const otherKey = String(other.json.deleteKey);
+    const keyHash = createHash("sha256").update(key).digest("hex");
+    check(/^[A-Za-z0-9_-]{43}$/.test(key), "Anahtar 32 baytlık base64url");
+    check(key !== otherKey, "Her bağlantının anahtarı farklı");
+    checkEqual(repository.deleteKeyHashes.get("silinecek"), keyHash, "Yalnızca SHA-256 özeti saklanıyor");
+
+    const limiterCalls = limiter.calls;
+    let reference = "";
+    const logs = await captureLogs(async () => {
+      const refused: Array<[string, Reply]> = [
+        ["Yanlış anahtar", await remove("silinecek", otherKey)],
+        ["Eksik anahtar", await remove("silinecek")],
+        ["Bozuk anahtar", await remove("silinecek", "kisa")],
+        ["Özetin kendisi", await remove("silinecek", keyHash)],
+        ["Sorgudaki anahtar", await remove(`silinecek?deleteKey=${key}&x-delete-key=${key}`)],
+        ["Bilinmeyen kısa ad", await remove("yok-boyle", key)],
+        ["Geçersiz kısa ad", await remove("a", key)],
+        ["Özeti olmayan bağlantı", await remove("eski-link", key)],
+      ];
+      reference = refused[0]?.[1].text ?? "";
+      for (const [label, reply] of refused) {
+        checkEqual(reply.status, 404, `${label} 404 döndü`);
+        checkEqual(reply.json.error, "not_found", `${label} kodu not_found`);
+        checkEqual(reply.text, reference, `${label} gövdesi diğerleriyle aynı`);
+      }
+      checkEqual(repository.links.size, 3, "Reddedilen isteklerin hiçbiri silmedi");
+
+      for (const method of ["GET", "POST", "PUT", "PATCH", "OPTIONS"]) {
+        const reply = await client.send("/api/links/silinecek", {
+          method,
+          headers: { "x-delete-key": key },
+        });
+        checkEqual(reply.status, 405, `${method} 405 döndü`);
+        checkEqual(reply.headers.allow, "DELETE", `${method} 405 Allow: DELETE`);
+        checkEqual(reply.headers["access-control-allow-origin"], undefined, `${method} CORS yok`);
+      }
+
+      repository.down = true;
+      const outage = await remove("silinecek", key);
+      checkEqual(outage.status, 503, "Veritabanı yokken silme 503 döndü");
+      checkEqual(outage.json.error, "service_unavailable", "Silme 503 yanıtı JSON");
+      check(!outage.text.includes("db-secret"), "Silme 503 yanıtı ayrıntı sızdırmıyor");
+      repository.down = false;
+
+      const list = await client.list();
+      const stats = await client.send("/silinecek+");
+      checkEqual(stats.status, 200, "Silmeden önce istatistik 200");
+      for (const secret of [key, keyHash, "deleteKey"]) {
+        check(!list.text.includes(secret), "Yönetim listesi anahtar veya özet içermiyor");
+        check(!stats.text.includes(secret), "İstatistik sayfası anahtar veya özet içermiyor");
+      }
+
+      const deleted = await remove("silinecek", key);
+      checkEqual(deleted.status, 204, "Doğru anahtar 204 döndü");
+      checkEqual(deleted.text, "", "204 gövdesi boş");
+      checkEqual((await client.send("/silinecek")).status, 404, "Silinen bağlantı 404");
+      checkEqual((await client.send("/silinecek+")).status, 404, "Silinen istatistik 404");
+      const again = await remove("silinecek", key);
+      checkEqual(again.status, 404, "İkinci silme 404 döndü");
+      checkEqual(again.text, reference, "İkinci silme gövdesi aynı");
+      checkEqual((await client.send("/kalacak")).status, 302, "Diğer bağlantı çalışıyor");
+      checkEqual(limiter.calls, limiterCalls, "Silme limiter'ı çağırmıyor");
+
+      const reused = await client.create({ url: TARGET_URL, slug: "silinecek" });
+      checkEqual(reused.status, 201, "Silinen kısa ad yeniden kullanılabiliyor");
+      checkEqual((await remove("silinecek", key)).status, 404, "Eski anahtar yeni bağlantıyı silemiyor");
+    });
+
+    check(logs.includes('"route":"delete"'), "Log silme yol etiketini içeriyor");
+    for (const secret of [key, otherKey, keyHash, "silinecek", "db-secret"]) {
+      check(!logs.includes(secret), "Silme logu anahtar, özet veya kısa ad içermiyor");
+    }
+  });
+}
+
+async function testReusedSlugDuringRedirect(): Promise<void> {
+  console.log("\nYönlendirme sırasında silinip yeniden oluşturma");
+  await withApp({ indexable: true }, async ({ client, repository }) => {
+    const oldUrl = "https://example.com/eski-hedef";
+    const newUrl = "https://example.com/yeni-hedef";
+    repository.seed("yarisan", oldUrl, new Date());
+
+    const readLink = repository.getLink.bind(repository);
+    let replaced = false;
+    repository.getLink = async (slug) => {
+      const link = await readLink(slug);
+      if (!replaced) {
+        replaced = true;
+        repository.links.delete(slug);
+        repository.seed(slug, newUrl, new Date());
+      }
+      return link;
+    };
+
+    const raced = await client.send("/yarisan");
+    check(replaced, "Bağlantı okuma ile sayma arasında değişti");
+    checkEqual(raced.status, 404, "Değişen bağlantı 404 döndü");
+    checkEqual(raced.headers.location, undefined, "Eski adres Location olarak gönderilmedi");
+    check(!raced.text.includes("eski-hedef"), "Eski adres gövdede yok");
+    checkEqual(raced.text, (await client.send("/yok-boyle")).text, "Yanıt eksik bağlantıyla aynı");
+    checkEqual(repository.links.get("yarisan")?.clicks, 0, "Yeni bağlantının sayacı artmadı");
+    checkEqual(repository.daily.has("yarisan"), false, "Yeni bağlantıya günlük tıklama yazılmadı");
+
+    const next = await client.send("/yarisan");
+    checkEqual(next.headers.location, newUrl, "Sonraki istek yeni adrese gidiyor");
+    checkEqual(repository.links.get("yarisan")?.clicks, 1, "Sonraki istek sayıldı");
   });
 }
 
@@ -718,6 +851,28 @@ async function testUpstashLimiter(): Promise<void> {
     stub(uncached([-1, 40]));
     check(await rejects(build()), "EVAL yanıtı da doğrulanıyor");
 
+    // Plausible values, but as strings: only the type gives them away.
+    const burstStrings = () => ({ result: ["4", String(Date.now() + 2000), "5"] });
+    stub(burstStrings);
+    check(await rejects(build()), "EVALSHA: kısa süreli sınırda sayı dizeleri reddedildi");
+    checkEqual(requests.length, 1, "Ret ilk EVALSHA yanıtından geldi");
+    for (const reply of [["1", "40"], ["1", 40], [1, "40"]]) {
+      const label = JSON.stringify(reply);
+      stub((body) => (body.includes(":burst:") ? burstAllowed() : { result: reply }));
+      check(await rejects(build()), `EVALSHA: uzun süreli sınırda ${label} reddedildi`);
+      checkEqual(requests.length, 2, "Ret uzun süreli EVALSHA yanıtından geldi");
+      stub(uncached(reply));
+      check(await rejects(build()), `EVAL: uzun süreli sınırda ${label} reddedildi`);
+      checkEqual(requests.length, 4, "Ret uzun süreli EVAL yanıtından geldi");
+    }
+    stub((body) =>
+      body.toLowerCase().includes("evalsha")
+        ? { error: "NOSCRIPT No matching script" }
+        : burstStrings(),
+    );
+    check(await rejects(build()), "EVAL: kısa süreli sınırda sayı dizeleri reddedildi");
+    checkEqual(requests.length, 2, "Ret kısa süreli EVAL yanıtından geldi");
+
     stub(() => {
       throw new TypeError("fetch failed");
     });
@@ -749,6 +904,8 @@ async function main(): Promise<void> {
   await testCreateAndRedirect();
   await testValidation();
   await testLimiterAndOutages();
+  await testDelete();
+  await testReusedSlugDuringRedirect();
   await testAdminList();
   await testHeaders();
   console.log("\nSmoke test başarılı.");

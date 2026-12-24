@@ -81,12 +81,16 @@ export function createRepository(connectionString: string): {
   close(): Promise<void>;
 } {
   const pool = createPool(connectionString);
-  const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
+  const prisma = new PrismaClient({
+    adapter: new PrismaPg(pool),
+    // No read needs the hash, so it never leaves the database.
+    omit: { link: { deleteKeyHash: true } },
+  });
 
   const repository: LinkRepository = {
-    async insertLink({ slug, url }) {
+    async insertLink({ slug, url, deleteKeyHash }) {
       try {
-        await prisma.link.create({ data: { slug, url }, select: { slug: true } });
+        await prisma.link.create({ data: { slug, url, deleteKeyHash }, select: { slug: true } });
         return true;
       } catch (error) {
         // The primary key is the only unique constraint on links.
@@ -97,12 +101,18 @@ export function createRepository(connectionString: string): {
       }
     },
 
+    async deleteLink(slug, deleteKeyHash) {
+      // Day buckets go with the link through ON DELETE CASCADE.
+      const { count } = await prisma.link.deleteMany({ where: { slug, deleteKeyHash } });
+      return count > 0;
+    },
+
     async getLink(slug) {
       const link = await prisma.link.findUnique({ where: { slug } });
       return link ? toRecord(link) : null;
     },
 
-    async recordClick(slug, at) {
+    async recordClick(slug, url, at) {
       const timestamp = at.toISOString();
       const day = timestamp.slice(0, 10);
       // One statement, so the total and the day bucket commit together without
@@ -112,7 +122,7 @@ export function createRepository(connectionString: string): {
           UPDATE links
           SET clicks = clicks + 1,
               last_clicked_at = GREATEST(last_clicked_at, ${timestamp}::text::timestamptz)
-          WHERE slug = ${slug}
+          WHERE slug = ${slug} AND url = ${url}
           RETURNING slug
         )
         INSERT INTO clicks_by_day (slug, day, count)
@@ -183,7 +193,7 @@ function utcDay(day: string): Date {
   return new Date(`${day}T00:00:00.000Z`);
 }
 
-function toRecord(link: Link): LinkRecord {
+function toRecord(link: Omit<Link, "deleteKeyHash">): LinkRecord {
   return {
     slug: link.slug,
     url: link.url,

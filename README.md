@@ -45,7 +45,7 @@ Open http://localhost:4200.
 
 Without the Upstash variables and the IP key, creating links answers `503`. Everything else works.
 
-Links to the app's own domains are refused, both when they are created and when they are followed. That covers `BASE_URL` with and without `www`, the project's `vercel.app` domains and everything in `OWN_HOSTS`.
+Links to the app's own domains are refused, both when they are created and when they are followed. That covers `BASE_URL` with and without `www`, the project's standard `vercel.app` domains and everything in `OWN_HOSTS`. Custom Vercel aliases, and aliases that Vercel truncates because the branch name is too long, are not recognised automatically, so list them in `OWN_HOSTS`.
 
 Remote database connections always verify the TLS certificate. Supabase's public root CA is included in `src/db.ts` because Node does not trust it by default. `sslmode` in `DATABASE_URL` is ignored.
 
@@ -68,7 +68,25 @@ $body = @{ url = "https://example.com/long/path"; slug = "my-link" } | ConvertTo
 Invoke-RestMethod -Method Post -Uri "http://localhost:4200/api/links" -ContentType "application/json" -Body $body
 ```
 
-Returns `201` with `{ "slug": "my-link", "shortUrl": "http://localhost:4200/my-link" }`. `slug` is optional: 3 to 32 letters, digits, `-` or `_`. A taken slug returns `409`, and too many requests return `429` with `Retry-After`.
+Returns `201` with `{ "slug": "my-link", "shortUrl": "http://localhost:4200/my-link", "deleteKey": "..." }`. `slug` is optional: 3 to 32 letters, digits, `-` or `_`. A taken slug returns `409`, and too many requests return `429` with `Retry-After`.
+
+`deleteKey` is sent only this once, and the database stores just its SHA-256 hash. Keep it secret: whoever has it can delete the link.
+
+### Delete a link
+
+```bash
+curl -i -X DELETE http://localhost:4200/api/links/my-link \
+  -H "X-Delete-Key: $DELETE_KEY"
+```
+
+```powershell
+$created = Invoke-RestMethod -Method Post -Uri "http://localhost:4200/api/links" -ContentType "application/json" -Body $body
+Invoke-RestMethod -Method Delete -Uri "http://localhost:4200/api/links/$($created.slug)" -Headers @{ "X-Delete-Key" = $created.deleteKey }
+```
+
+Returns `204`. The link stops working, its daily stats are deleted with it, and the slug becomes available again. A missing or wrong key, an unknown slug and a link created before delete keys existed all return the same `404`. The key is only read from the header, never from the URL.
+
+There are no accounts. The landing page keeps each key in the browser's `localStorage` and lists those links with a delete button, so a link can only be deleted there from the browser that created it. Clearing browser data, private windows and other devices lose that ability, and a lost key cannot be recovered. The operator can still [take a link down](#take-down-a-bad-link).
 
 ### List links
 
@@ -105,7 +123,7 @@ Newest first. `limit` is 1 to 100, default 50. Pass `nextCursor` back as `?curso
 
 Clicks count `GET` redirect requests, not unique people: repeat visits and bots count too. `HEAD` requests and browser prefetches are redirected without being counted.
 
-Database queries time out in the app after 5 seconds, but Postgres may still finish and commit them. After a `503`, a link may already exist or a click may already be counted, so check before you retry with the same slug.
+Database queries time out in the app after 5 seconds, but Postgres may still finish and commit them. After a `503`, a link may already exist or a click may already be counted, so check before you retry with the same slug. A link created that way has no known delete key.
 
 ## Migrations
 
