@@ -26,7 +26,7 @@ const OWN_URLS = [
   "http://www.kisa.test:8080/abc",
   "https://KISA.test./abc",
   "https://kisa-git-main.vercel.app/abc",
-  "https://link-shortener.vercel.app/abc",
+  "https://link-shortener-murex-eta.vercel.app/abc",
   "https://link-shortener-flyinggrasss-projects.vercel.app/abc",
   "https://link-shortener-a1b2c3d4e-flyinggrasss-projects.vercel.app/abc",
   "https://LINK-shortener-git-main-flyinggrasss-projects.vercel.app./abc",
@@ -343,7 +343,7 @@ async function testValidation(): Promise<void> {
 
     const foreignUrls = [
       "https://link-shortener-a1b2c3-baska-projects.vercel.app/abc",
-      "https://link-shortener.vercel.app.example.com/abc",
+      "https://link-shortener-murex-eta.vercel.app.example.com/abc",
     ];
     for (const url of foreignUrls) {
       checkEqual((await client.create({ url })).status, 201, `${url} kabul edildi`);

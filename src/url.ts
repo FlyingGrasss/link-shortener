@@ -2,7 +2,7 @@ const MAX_URL_LENGTH = 2048;
 const NO_HOSTS: ReadonlySet<string> = new Set();
 /** The project's Vercel domain and its deployment, branch and team aliases. */
 const PROJECT_HOST_PATTERN =
-  /^link-shortener(?:-(?:(?:git-[a-z0-9-]+|[a-z0-9]{9})-)?flyinggrasss-projects)?\.vercel\.app$/;
+  /^link-shortener-(?:murex-eta|(?:(?:git-[a-z0-9-]+|[a-z0-9]{9})-)?flyinggrasss-projects)\.vercel\.app$/;
 
 export type UrlValidation =
   | { ok: true; url: string }
